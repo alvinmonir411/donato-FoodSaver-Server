@@ -4,6 +4,8 @@ const dotenv = require("dotenv");
 const { ObjectId } = require("mongodb");
 const admin = require("firebase-admin");
 const { MongoClient, ServerApiVersion } = require("mongodb");
+const Stripe = require("stripe");
+
 dotenv.config();
 
 // Initialize app
@@ -13,6 +15,25 @@ const port = process.env.PORT || 5000;
 // Middleware
 app.use(cors());
 app.use(express.json());
+// stripe Payment
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+app.post("/create-payment-intent", async (req, res) => {
+  const { amount } = req.body;
+
+  try {
+    const paymentIntent = await stripe.paymentIntents.create({
+      amount: amount * 100, // Stripe uses cents
+      currency: "usd",
+      payment_method_types: ["card"],
+    });
+
+    res.send({
+      clientSecret: paymentIntent.client_secret,
+    });
+  } catch (error) {
+    res.status(500).send({ error: error.message });
+  }
+});
 // Verify the token using Firebase Admin SDK\
 const decoded = Buffer.from(
   process.env.VITE_FIREBASE_Service_KEY,
@@ -63,6 +84,9 @@ async function run() {
   try {
     await client.connect();
     const userCollection = client.db("ZapshipDb").collection("User");
+    const charityRequestsCollection = client
+      .db("ZapshipDb")
+      .collection("charityRoleRequests");
     // get user role
     app.get("/users/role/:email", verifyFirebaseToken, async (req, res) => {
       const email = req.params.email;
@@ -190,9 +214,84 @@ async function run() {
           res.status(500).send({ message: "Failed to delete user" });
         }
       }
+    ); // GET all charity requests (for admin dashboard)
+    app.get(
+      "/charity_role_requests",
+      verifyFirebaseToken,
+      verifyAdmin,
+      async (req, res) => {
+        try {
+          const result = await charityRequestsCollection.find().toArray();
+          res.status(200).json(result);
+        } catch (error) {
+          res.status(500).json({ message: "Failed to load charity requests" });
+        }
+      }
     );
+
+    // PATCH to approve or reject a request
+    app.patch(
+      "/charity_role_requests/:id",
+      verifyFirebaseToken,
+      verifyAdmin,
+      async (req, res) => {
+        const { id } = req.params;
+        const { status } = req.body;
+
+        try {
+          const result = await charityRequestsCollection.updateOne(
+            { _id: new ObjectId(id) },
+            { $set: { requestStatus: status } }
+          );
+
+          // Optionally update the user's role in another collection
+          if (status === "Approved") {
+            await userCollection.updateOne(
+              { email: req.body.email },
+              { $set: { role: "charity" } },
+              { upsert: true }
+            );
+          }
+
+          res.json({ message: `Request ${status}`, result });
+        } catch (err) {
+          res.status(500).json({ message: "Failed to update request" });
+        }
+      }
+    );
+
     // here is for User
-    // 1. Get current user data (GET /api/user/me)
+
+    // ✅ Search user by email or name
+    app.get(
+      "/users/search",
+      verifyFirebaseToken,
+      verifyAdmin,
+      async (req, res) => {
+        const query = req.query.query;
+        const user = await userCollection.findOne({
+          $or: [{ email: query }, { name: { $regex: query, $options: "i" } }],
+        });
+
+        if (user) {
+          res.send(user);
+        } else {
+          res.status(404).send({ message: "User not found" });
+        }
+      }
+    );
+
+    // ✅ Update user role
+    app.patch("/users/update-role", async (req, res) => {
+      const { email, role } = req.body;
+      const result = await userCollection.updateOne(
+        { email },
+        { $set: { role } }
+      );
+
+      res.send(result);
+    });
+
     app.get("/api/user/me", verifyFirebaseToken, async (req, res) => {
       const email = req.user.email; // Get email from Firebase token
 
@@ -234,15 +333,108 @@ async function run() {
         res.status(500).json({ message: "Internal server error" });
       }
     });
+    // for delet users
+    app.delete("/users/:email", async (req, res) => {
+      const email = req.params.email;
+      if (!email) {
+        return res.status(400).json({ error: "Email is required" });
+      }
 
-    // Send a ping to confirm a successful connection
+      try {
+        const user = await userCollection.findOne({ email });
+        if (!user) {
+          return res.status(404).json({ error: "User not found" });
+        }
+
+        const deleteResult = await userCollection.deleteOne({ email });
+        if (deleteResult.deletedCount === 0) {
+          return res
+            .status(500)
+            .json({ error: "Failed to delete user from DB" });
+        }
+
+        res.json({ message: "User deleted successfully" });
+      } catch (error) {
+        console.error("Error deleting user:", error);
+        res.status(500).json({ error: "Internal server error" });
+      }
+    });
+
+    // for become cheryti
+    app.post("/charity_role_requests", async (req, res) => {
+      try {
+        const {
+          email,
+          transactionId,
+          amount,
+          paymentStatus = "Paid",
+          requestStatus = "Pending",
+          createdAt,
+        } = req.body;
+
+        // Check if user already requested charity role
+        const existingRequest = await charityRequestsCollection.findOne({
+          email,
+        });
+
+        if (existingRequest) {
+          return res.status(400).json({
+            success: false,
+            message:
+              "You have already applied for the charity role. Please wait for approval.",
+          });
+        }
+
+        const request = {
+          email,
+          transactionId,
+          amount,
+          paymentStatus,
+          requestStatus,
+          createdAt: createdAt ? new Date(createdAt) : new Date(),
+        };
+
+        const result = await charityRequestsCollection.insertOne(request);
+
+        res.status(201).json({
+          success: true,
+          message: "Charity role request submitted successfully",
+          insertedId: result.insertedId,
+        });
+      } catch (error) {
+        console.error("Error submitting charity role request:", error);
+        res.status(500).json({
+          success: false,
+          message: "Failed to submit charity role request",
+        });
+      }
+    });
+    // Check if user already applied
+    app.get("/charity_role_requests/check/:email", async (req, res) => {
+      try {
+        const { email } = req.params;
+
+        const existingRequest = await charityRequestsCollection.findOne({
+          email,
+          requestStatus: { $in: ["Pending", "Approved"] },
+        });
+
+        if (existingRequest) {
+          return res.json({ applied: true });
+        } else {
+          return res.json({ applied: false });
+        }
+      } catch (error) {
+        console.error(error);
+        res.status(500).json({ message: "Server error" });
+      }
+    });
+
     await client.db("admin").command({ ping: 1 });
     console.log(
       "Pinged your deployment. You successfully connected to MongoDB!"
     );
   } finally {
-    // // Ensures that the client will close when you finish/error
-    // await client.close();
   }
 }
 run().catch(console.dir);
