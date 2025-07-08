@@ -84,6 +84,8 @@ async function run() {
   try {
     await client.connect();
     const userCollection = client.db("ZapshipDb").collection("User");
+    const donationCollection = client.db("ZapshipDb").collection("Donations");
+    const favoriteCollection = client.db("ZapshipDb").collection("Favorites");
     const charityRequestsCollection = client
       .db("ZapshipDb")
       .collection("charityRoleRequests");
@@ -430,6 +432,342 @@ async function run() {
       }
     });
 
+    // for restrurent
+
+    app.post("/donations", verifyFirebaseToken, async (req, res) => {
+      try {
+        const donation = req.body;
+        donation.isVerified = "Pending";
+        donation.donationStatus = "Available";
+        donation.createdAt = new Date();
+
+        const result = await donationCollection.insertOne(donation);
+        res.send(result);
+      } catch (error) {
+        console.error("Error adding donation:", error);
+        res.status(500).send({ message: "Failed to add donation" });
+      }
+    });
+    app.get("/my-donations", verifyFirebaseToken, async (req, res) => {
+      const email = req.query.email;
+      console.log("Looking for donations from:", email);
+      const matchedDonations = await donationCollection
+        .find({ restaurantEmail: email })
+        .toArray();
+
+      res.send(matchedDonations);
+    });
+
+    app.get("/alldonations", verifyFirebaseToken, async (req, res) => {
+      try {
+        const donations = await donationCollection
+          .find({ isVerified: "Verified" })
+          .sort({ createdAt: -1 })
+          .toArray();
+        res.send(donations);
+      } catch (error) {
+        console.error(error);
+        res.status(500).send({ message: "Server error" });
+      }
+    });
+
+    // for update doantion
+    app.get("/donations/:id", verifyFirebaseToken, async (req, res) => {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: "Invalid donation ID" });
+      }
+
+      const donation = await donationCollection.findOne({
+        _id: new ObjectId(id),
+      });
+      if (!donation) {
+        return res.status(404).send({ message: "Donation not found" });
+      }
+
+      res.send(donation);
+    });
+    app.put("/donations/:id", verifyFirebaseToken, async (req, res) => {
+      const id = req.params.id;
+      const updatedDonation = { ...req.body, status: "Pending" };
+      const result = await donationCollection.updateOne(
+        { _id: new ObjectId(id) },
+        { $set: updatedDonation }
+      );
+      res.send(result);
+    });
+
+    // GET Pending Donations (for admin)
+
+    // GET donations with optional status filter
+    app.get("/donations", async (req, res) => {
+      const { status } = req.query;
+
+      let query = {};
+      // If a valid status is provided in the query, add it to the filter
+      if (status && ["Pending", "Verified", "Rejected"].includes(status)) {
+        query.isVerified = status;
+      }
+
+      try {
+        const result = await donationCollection.find(query).toArray();
+        res.send(result);
+      } catch (err) {
+        console.error("Error fetching donations:", err);
+        res.status(500).send({ error: "Server error" });
+      }
+    });
+
+    // PATCH to update isVerified and status
+    app.patch(
+      "/donations/:id/status",
+      verifyFirebaseToken,
+      verifyAdmin,
+      async (req, res) => {
+        const { id } = req.params;
+        const { isVerified, status } = req.body;
+
+        try {
+          const result = await donationCollection.updateOne(
+            { _id: new ObjectId(id) },
+            { $set: { isVerified, status } }
+          );
+
+          if (result.modifiedCount === 0) {
+            return res
+              .status(404)
+              .send({ error: "Donation not found or not updated" });
+          }
+          res.send({ message: "Status updated successfully" });
+        } catch (err) {
+          console.error("Error updating status:", err);
+          res.status(500).send({ error: "Server error" });
+        }
+      }
+    );
+    // donation Requested
+
+    app.patch(
+      "/donations/:id/request",
+      verifyFirebaseToken,
+      async (req, res) => {
+        const { id } = req.params;
+        console.log(id);
+        const {
+          charityEmail,
+          charityName,
+          requestDescription,
+          requestPickupTime,
+          Pickupstatus,
+        } = req.body;
+
+        try {
+          const result = await donationCollection.updateOne(
+            {
+              _id: new ObjectId(id),
+              donationStatus: "Available", // optional condition
+              isVerified: "Verified", // make sure only verified donations are updated
+            },
+            {
+              $set: {
+                status: "Requested",
+                requestedBy: charityEmail,
+                charityName,
+                requestDescription,
+                requestPickupTime,
+                Pickupstatus,
+              },
+            }
+          );
+
+          if (result.modifiedCount === 0) {
+            return res
+              .status(404)
+              .json({ message: "No donation updated. Check ID or status." });
+          }
+
+          res.json({ message: "Donation requested successfully!" });
+        } catch (error) {
+          console.error("Error updating donation request:", error);
+          res.status(500).json({ message: "Internal server error." });
+        }
+      }
+    );
+    app.get("/restaurant/donations", verifyFirebaseToken, async (req, res) => {
+      const { email, status } = req.query;
+
+      const filter = { restaurantEmail: email };
+      if (status) filter.status = status;
+
+      try {
+        const donations = await donationCollection
+          .find(filter)
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        res.send(donations);
+      } catch (err) {
+        console.error(err);
+        res.status(500).json({ message: "Server error" });
+      }
+    });
+
+    // retrurent response
+    app.patch(
+      "/donations/:id/respond",
+      verifyFirebaseToken,
+      async (req, res) => {
+        const { id } = req.params;
+        const { action } = req.body; // expected values: "accept" or "reject"
+
+        try {
+          // Find the donation by id that currently has status "Requested"
+          const filter = { _id: new ObjectId(id), status: "Requested" };
+
+          let updateDoc = {};
+
+          if (action === "accept") {
+            updateDoc = {
+              $set: {
+                status: "Accepted",
+                donationStatus: "Requested", // or whichever field you use to track main status
+                Pickupstatus: "Pending",
+              },
+            };
+          } else if (action === "reject") {
+            updateDoc = {
+              $set: {
+                status: "Rejected",
+                donationStatus: "Available", // reset to available so it can be requested again
+                Pickupstatus: "Cancelled",
+                charityName: null,
+                requestedBy: null,
+                requestDescription: null,
+                requestPickupTime: null,
+              },
+            };
+          } else {
+            return res.status(400).json({ message: "Invalid action" });
+          }
+
+          const result = await donationCollection.updateOne(filter, updateDoc);
+
+          if (result.modifiedCount === 0) {
+            return res.status(404).json({
+              message: "No donation updated, maybe wrong status or ID",
+            });
+          }
+
+          res.json({ message: `Donation request ${action}ed successfully` });
+        } catch (error) {
+          console.error("Error responding to donation request:", error);
+          res.status(500).json({ message: "Internal server error" });
+        }
+      }
+    );
+    // for pickup confirm
+    app.patch(
+      "/donations/:id/pickup",
+      verifyFirebaseToken,
+      async (req, res) => {
+        const { id } = req.params;
+        const userEmail = req.user.email;
+
+        try {
+          // Make sure only the charity who requested can confirm pickup
+          const donation = await donationCollection.findOne({
+            _id: new ObjectId(id),
+          });
+
+          if (!donation) {
+            return res.status(404).json({ message: "Donation not found" });
+          }
+
+          if (donation.requestedBy !== userEmail) {
+            return res.status(403).json({
+              message:
+                "You are not authorized to confirm pickup for this donation.",
+            });
+          }
+
+          if (donation.Pickupstatus === "Confirmed") {
+            return res
+              .status(400)
+              .json({ message: "Pickup already confirmed." });
+          }
+
+          // Update pickup status to Confirmed
+          const result = await donationCollection.updateOne(
+            { _id: new ObjectId(id) },
+            {
+              $set: {
+                Pickupstatus: "Confirmed",
+                donationStatus: "Successfully Donated",
+              },
+            }
+          );
+
+          if (result.modifiedCount === 0) {
+            return res
+              .status(500)
+              .json({ message: "Failed to confirm pickup." });
+          }
+
+          res.json({ message: "Pickup confirmed successfully." });
+        } catch (error) {
+          console.error("Pickup confirmation error:", error);
+          res.status(500).json({ message: "Internal server error." });
+        }
+      }
+    );
+
+    // for favart
+    app.post("/favorites", verifyFirebaseToken, async (req, res) => {
+      const { donationId } = req.body;
+      const userEmail = req.user.email;
+      console.log(donationId);
+      // Prevent duplicates
+      const existing = await favoriteCollection.findOne({
+        userEmail,
+        donationId,
+      });
+      if (existing)
+        return res.status(409).send({ message: "Already in favorites" });
+
+      const result = await favoriteCollection.insertOne({
+        userEmail,
+        donationId,
+        savedAt: new Date(),
+      });
+      res.send(result);
+    });
+    app.get("/favorites", verifyFirebaseToken, async (req, res) => {
+      const userEmail = req.user.email;
+
+      const favorites = await favoriteCollection.find({ userEmail }).toArray();
+
+      const donationIds = favorites.map((f) => new ObjectId(f.donationId));
+      const donations = await donationCollection
+        .find({ _id: { $in: donationIds } })
+        .toArray();
+
+      res.send(donations);
+    });
+    app.delete(
+      "/favorites/:donationId",
+      verifyFirebaseToken,
+      async (req, res) => {
+        const userEmail = req.user.email;
+        const { donationId } = req.params;
+
+        const result = await favoriteCollection.deleteOne({
+          userEmail,
+          donationId,
+        });
+        res.send(result);
+      }
+    );
     await client.db("admin").command({ ping: 1 });
     console.log(
       "Pinged your deployment. You successfully connected to MongoDB!"
