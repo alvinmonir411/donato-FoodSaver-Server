@@ -261,8 +261,11 @@ async function run() {
       verifyFirebaseToken,
       verifyAdmin,
       async (req, res) => {
+        console.log("Request body received:", req.body);
         try {
-          const result = await charityRequestsCollection.find().toArray();
+          const result = await charityRequestsCollection
+            .find({ requestStatus: Pending })
+            .toArray();
           res.status(200).json(result);
         } catch (error) {
           res.status(500).json({ message: "Failed to load charity requests" });
@@ -446,6 +449,20 @@ async function run() {
       }
     });
 
+    app.get("/getMytransection", async (req, res) => {
+      const email = req.query.email;
+
+      try {
+        const result = await charityRequestsCollection
+          .find({ email }) // ✅ use `find` to return a cursor
+          .toArray(); // ✅ now you can use `.toArray()`
+
+        res.send(result); // ✅ always returns an array
+      } catch (error) {
+        console.error("Error fetching transactions:", error);
+        res.status(500).send({ message: "Internal Server Error" });
+      }
+    });
     // 👨‍🍳 ----------------------------- RESTAURANT ROUTES -----------------------------
 
     // Add new donation (restaurant)
@@ -676,6 +693,70 @@ async function run() {
     // 👼 ----------------------------- CHARITY ROUTES -----------------------------
 
     // ------------🔒 Charity Protected Routes (Require Charity Role)----------------
+    // for charity dashboard
+
+    app.get(
+      "/charity/dashboard-stats",
+      verifyFirebaseToken,
+      async (req, res) => {
+        try {
+          const userEmail = req.user.email; // from token
+          // Step 1: Donation Requests by charity
+          const totalRequests = await donationCollection.countDocuments({
+            charityEmail: userEmail,
+          });
+
+          const pendingRequests = await donationCollection.countDocuments({
+            charityEmail: userEmail,
+            status: "Pending",
+          });
+
+          const confirmedPickups = await donationCollection.countDocuments({
+            requestedBy: userEmail,
+            Pickupstatus: "Confirmed",
+          });
+
+          // Step 2: Favorites count (favorites saved by this charity)
+          const totalFavorites = await favoriteCollection.countDocuments({
+            userEmail,
+          });
+
+          // Step 3: Recent donation requests (limit 5, sorted desc)
+          const recentRequests = await donationCollection
+            .find({ charityEmail: userEmail })
+            .sort({ createdAt: -1 })
+            .limit(5)
+            .toArray();
+
+          // Optional: Calculate average rating of donations requested by charity
+          const donationIds = recentRequests.map((req) =>
+            ObjectId(req.donationId)
+          );
+
+          const reviews = await reviewsCollection
+            .find({ donationId: { $in: donationIds.map(String) } })
+            .toArray();
+
+          const avgRating =
+            reviews.reduce(
+              (sum, r) => sum + (r.rating?.$numberInt ?? r.rating ?? 0),
+              0
+            ) / (reviews.length || 1);
+
+          res.json({
+            totalRequests,
+            pendingRequests,
+            confirmedPickups,
+            totalFavorites,
+            recentRequests,
+            avgRating: avgRating.toFixed(2),
+          });
+        } catch (error) {
+          console.error("Error fetching charity dashboard stats:", error);
+          res.status(500).json({ message: "Server error" });
+        }
+      }
+    );
 
     // ✅ 1. Get all donation requests made by this charity
     app.get("/requests", verifyFirebaseToken, async (req, res) => {
@@ -736,52 +817,49 @@ async function run() {
     });
 
     // Submit charity role request
+    app.get("/charity_role_requests/check/:email", async (req, res) => {
+      const { email } = req.params;
 
-    app.post("/charity_role_requests", async (req, res) => {
       try {
-        const {
-          email,
-          transactionId,
-          amount,
-          paymentStatus = "Paid",
-          requestStatus = "Pending",
-          createdAt,
-        } = req.body;
-
-        // Check if user already requested charity role
         const existingRequest = await charityRequestsCollection.findOne({
-          email,
+          userEmail: email,
         });
 
         if (existingRequest) {
-          return res.status(400).json({
-            success: false,
-            message:
-              "You have already applied for the charity role. Please wait for approval.",
+          return res.send({
+            applied: true,
+            status: existingRequest.status,
           });
+        } else {
+          return res.send({ applied: false });
+        }
+      } catch (error) {
+        console.error("Error checking charity role request:", error);
+        return res.status(500).send({ message: "Internal server error" });
+      }
+    });
+
+    app.post("/charity_role_requests", async (req, res) => {
+      try {
+        const { email } = req.body;
+        console.log(email);
+        const exists = await charityRequestsCollection.findOne({ email });
+        if (exists) {
+          return res.status(400).json({ message: "Already applied." });
         }
 
-        const request = {
-          email,
-          transactionId,
-          amount,
-          paymentStatus,
-          requestStatus,
-          createdAt: createdAt ? new Date(createdAt) : new Date(),
-        };
-
-        const result = await charityRequestsCollection.insertOne(request);
+        const result = await charityRequestsCollection.insertOne({
+          ...req.body,
+          createdAt: new Date(), // just override to make sure timestamp exists
+        });
 
         res.status(201).json({
-          success: true,
-          message: "Charity role request submitted successfully",
+          message: "Request submitted.",
           insertedId: result.insertedId,
         });
-      } catch (error) {
-        console.error("Error submitting charity request:", error);
-        res
-          .status(500)
-          .json({ success: false, message: "Internal server error" });
+      } catch (err) {
+        console.error("❌ Error:", err);
+        res.status(500).json({ message: "Something went wrong." });
       }
     });
 
@@ -889,6 +967,7 @@ async function run() {
     });
 
     // Get favorites by user email
+
     app.get("/favorites", verifyFirebaseToken, async (req, res) => {
       const email = req.query.email;
 
@@ -898,6 +977,7 @@ async function run() {
           .find({ userEmail: email })
           .toArray();
 
+        // Extract donation IDs from favorites
         const donationIds = favorites.map(
           (fav) => new ObjectId(fav.donationId)
         );
@@ -907,7 +987,18 @@ async function run() {
           .find({ _id: { $in: donationIds } })
           .toArray();
 
-        res.json(donations);
+        // Step 3: For each donation, find the matching favorite and attach favoriteId
+        const donationsWithFavoriteId = donations.map((donation) => {
+          const match = favorites.find(
+            (fav) => fav.donationId === donation._id.toString()
+          );
+          return {
+            ...donation,
+            favoriteId: match?._id.toString(), // favorite document _id as string
+          };
+        });
+
+        res.json(donationsWithFavoriteId);
       } catch (error) {
         console.error("Error fetching favorites:", error);
         res.status(500).json({ message: "Server error" });
@@ -955,6 +1046,39 @@ async function run() {
         res.json(reviews);
       } catch (error) {
         console.error(error);
+        res.status(500).json({ message: "Server error" });
+      }
+    });
+    app.get("/reviews/user/:email", async (req, res) => {
+      const userEmail = req.params.email;
+      console.log(userEmail);
+
+      try {
+        const reviews = await reviewsCollection
+          .find({ reviewerEmail: userEmail })
+          .toArray();
+
+        res.json(reviews);
+      } catch (error) {
+        console.error("Failed to fetch reviews:", error);
+        res.status(500).json({ message: "Server error" });
+      }
+    }); // DELETE /reviews/:id
+    app.delete("/reviews/:id", async (req, res) => {
+      const reviewId = req.params.id;
+
+      try {
+        const result = await reviewsCollection.deleteOne({
+          _id: new ObjectId(reviewId),
+        });
+
+        if (result.deletedCount === 0) {
+          return res.status(404).json({ message: "Review not found" });
+        }
+
+        res.json({ message: "Review deleted successfully" });
+      } catch (error) {
+        console.error("Failed to delete review:", error);
         res.status(500).json({ message: "Server error" });
       }
     });
@@ -1030,9 +1154,9 @@ async function run() {
     app.get("/charity-requests/latest", async (req, res) => {
       try {
         const latestRequests = await charityRequestsCollection
-          .find({ status: "Pending" })
+          .find({ requestStatus: "Pending" })
           .sort({ createdAt: -1 })
-          .limit(3)
+          .limit(4)
           .toArray();
 
         res.json(latestRequests);
