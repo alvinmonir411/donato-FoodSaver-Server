@@ -113,6 +113,55 @@ async function run() {
     };
 
     // 👑 ----------------------------- ADMIN ROUTES -----------------------------
+    // admin dashboard
+    app.get("/admin/stats", async (req, res) => {
+      try {
+        const [
+          totalUsers,
+          totalDonations,
+          totalFavorites,
+          totalCharityRequests,
+          totalReviews,
+        ] = await Promise.all([
+          userCollection.estimatedDocumentCount(),
+          donationCollection.estimatedDocumentCount(),
+          favoriteCollection.estimatedDocumentCount(),
+          charityRequestsCollection.estimatedDocumentCount(),
+          reviewsCollection.estimatedDocumentCount(),
+        ]);
+
+        // Role breakdown
+        const roles = await userCollection
+          .aggregate([
+            {
+              $group: {
+                _id: "$role",
+                count: { $sum: 1 },
+              },
+            },
+          ])
+          .toArray();
+
+        // Recent Donations Activity
+        const recentDonations = await donationCollection
+          .find({})
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .toArray();
+
+        res.send({
+          totalUsers,
+          totalDonations,
+          totalFavorites,
+          totalCharityRequests,
+          totalReviews,
+          roleStats: roles,
+          recentDonations,
+        });
+      } catch (err) {
+        res.status(500).send({ error: "Failed to fetch stats" });
+      }
+    });
 
     // Get user role by email
     // Mark donation as featured
@@ -263,9 +312,7 @@ async function run() {
       async (req, res) => {
         console.log("Request body received:", req.body);
         try {
-          const result = await charityRequestsCollection
-            .find({ requestStatus: Pending })
-            .toArray();
+          const result = await charityRequestsCollection.find().toArray();
           res.status(200).json(result);
         } catch (error) {
           res.status(500).json({ message: "Failed to load charity requests" });
@@ -695,65 +742,57 @@ async function run() {
     // ------------🔒 Charity Protected Routes (Require Charity Role)----------------
     // for charity dashboard
 
+    // Route to fetch charity dashboard data
     app.get(
       "/charity/dashboard-stats",
       verifyFirebaseToken,
       async (req, res) => {
         try {
-          const userEmail = req.user.email; // from token
-          // Step 1: Donation Requests by charity
+          const userEmail = req.user.email;
           const totalRequests = await donationCollection.countDocuments({
-            charityEmail: userEmail,
+            requestedBy: userEmail,
           });
-
           const pendingRequests = await donationCollection.countDocuments({
-            charityEmail: userEmail,
-            status: "Pending",
+            requestedBy: userEmail,
+            donationStatus: "Requested",
           });
-
           const confirmedPickups = await donationCollection.countDocuments({
             requestedBy: userEmail,
-            Pickupstatus: "Confirmed",
+            donationStatus: "Successfully Donated",
           });
-
-          // Step 2: Favorites count (favorites saved by this charity)
           const totalFavorites = await favoriteCollection.countDocuments({
-            userEmail,
+            charityEmail: userEmail,
           });
-
-          // Step 3: Recent donation requests (limit 5, sorted desc)
           const recentRequests = await donationCollection
-            .find({ charityEmail: userEmail })
+            .find({ requestedBy: userEmail })
             .sort({ createdAt: -1 })
             .limit(5)
             .toArray();
-
-          // Optional: Calculate average rating of donations requested by charity
-          const donationIds = recentRequests.map((req) =>
-            ObjectId(req.donationId)
-          );
-
-          const reviews = await reviewsCollection
-            .find({ donationId: { $in: donationIds.map(String) } })
+          const avgRatingAgg = await reviewsCollection
+            .aggregate([
+              { $match: { charityEmail: userEmail } },
+              {
+                $group: {
+                  _id: "$charityEmail",
+                  avgRating: { $avg: "$rating" },
+                },
+              },
+            ])
             .toArray();
-
-          const avgRating =
-            reviews.reduce(
-              (sum, r) => sum + (r.rating?.$numberInt ?? r.rating ?? 0),
-              0
-            ) / (reviews.length || 1);
-
+          const avgRating = avgRatingAgg.length
+            ? avgRatingAgg[0].avgRating.toFixed(1)
+            : 0;
           res.json({
             totalRequests,
             pendingRequests,
             confirmedPickups,
             totalFavorites,
             recentRequests,
-            avgRating: avgRating.toFixed(2),
+            avgRating,
           });
-        } catch (error) {
-          console.error("Error fetching charity dashboard stats:", error);
-          res.status(500).json({ message: "Server error" });
+        } catch (err) {
+          console.error("Dashboard stats error:", err.message);
+          res.status(500).json({ error: err.message });
         }
       }
     );
@@ -930,6 +969,7 @@ async function run() {
               $set: {
                 donationStatus: "Successfully Donated",
                 status: "Donated",
+                Pickupstatus: "Piked-Up",
               },
             }
           );
@@ -1100,56 +1140,75 @@ async function run() {
       verifyFirebaseToken,
       async (req, res) => {
         try {
-          const { email, startDate, endDate } = req.query;
-
+          const { email } = req.query;
           if (!email) {
             return res.status(400).send({ message: "Missing email" });
           }
 
-          const match = {
-            restaurantEmail: email,
-            isVerified: "Verified",
-          };
+          const donations = await donationCollection
+            .find({ restaurantEmail: email, isVerified: "Verified" })
+            .toArray();
 
-          // Optional: filter by createdAt date range
-          if (startDate && endDate) {
-            match.createdAt = {
-              $gte: new Date(startDate),
-              $lte: new Date(endDate),
-            };
+          if (donations.length === 0) {
+            return res
+              .status(404)
+              .send({ message: "No donations found for this restaurant" });
           }
 
-          const pipeline = [
-            { $match: match },
-            {
-              $group: {
-                _id: "$foodType",
-                totalQuantity: {
-                  $sum: {
-                    $toInt: "$quantity", // convert quantity string to int
-                  },
-                },
-              },
-            },
-            {
-              $project: {
-                _id: 0,
-                foodType: "$_id",
-                totalQuantity: 1,
-              },
-            },
-            { $sort: { totalQuantity: -1 } },
-          ];
+          const stats = donations
+            .map((donation) => {
+              const quantity = donation.quantity
+                ? parseInt(donation.quantity.replace(/\D/g, ""))
+                : 0;
+              return {
+                foodType: donation.foodType,
+                quantity,
+                status: donation.status,
+              };
+            })
+            .reduce((acc, { foodType, quantity, status }) => {
+              if (acc[foodType]) {
+                acc[foodType].totalQuantity += quantity;
+                acc[foodType].count += 1;
+                if (status === "Accepted") {
+                  acc[foodType].acceptedCount += 1;
+                }
+              } else {
+                acc[foodType] = {
+                  foodType,
+                  totalQuantity: quantity,
+                  count: 1,
+                  acceptedCount: status === "Accepted" ? 1 : 0,
+                };
+              }
+              return acc;
+            }, {});
 
-          const stats = await donationCollection.aggregate(pipeline).toArray();
+          const result = Object.values(stats).map((item) => ({
+            ...item,
+            averageQuantity: item.totalQuantity / item.count,
+            acceptanceRate: item.acceptedCount / item.count,
+          }));
 
-          res.send(stats);
+          // Calculate total donations
+          const totalDonations = donations.reduce((acc, donation) => {
+            const quantity = donation.quantity
+              ? parseInt(donation.quantity.replace(/\D/g, ""))
+              : 0;
+            return acc + quantity;
+          }, 0);
+
+          res.send({
+            totalDonations,
+            stats: result,
+          });
         } catch (error) {
           console.error("❌ Error in /restaurant-donation-stats:", error);
           res.status(500).send({ message: "Server error" });
         }
       }
     );
+
     // for latest charity request
     app.get("/charity-requests/latest", async (req, res) => {
       try {
