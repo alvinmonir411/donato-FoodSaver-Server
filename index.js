@@ -1,12 +1,13 @@
+const dotenv = require("dotenv");
 const express = require("express");
 const cors = require("cors");
-const dotenv = require("dotenv");
-const { ObjectId } = require("mongodb");
-const admin = require("firebase-admin");
-const { MongoClient, ServerApiVersion } = require("mongodb");
-const Stripe = require("stripe");
 
 dotenv.config();
+const { ObjectId, AggregationCursor } = require("mongodb");
+const admin = require("firebase-admin");
+const { MongoClient, ServerApiVersion } = require("mongodb");
+const jwt = require("jsonwebtoken");
+const Stripe = require("stripe");
 
 // Initialize app
 const app = express();
@@ -36,36 +37,25 @@ app.post("/create-payment-intent", async (req, res) => {
   }
 });
 
-// Verify the token using Firebase Admin SDK
-const decoded = Buffer.from(
-  process.env.VITE_FIREBASE_Service_KEY,
-  "base64"
-).toString("utf8");
-const serviceAccount = JSON.parse(decoded);
+// const verifyFirebaseToken = async (req, res, next) => {
+//   const authHeader = req.headers.authorization;
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount),
-});
+//   if (!authHeader || !authHeader.startsWith("Bearer ")) {
+//     return res.status(401).json({ message: "Unauthorized: No token provided" });
+//   }
 
-const verifyFirebaseToken = async (req, res, next) => {
-  const authHeader = req.headers.authorization;
+//   const token = authHeader.split(" ")[1];
 
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return res.status(401).json({ message: "Unauthorized: No token provided" });
-  }
+//   try {
+//     const decodedToken = await admin.auth().verifyIdToken(token);
 
-  const token = authHeader.split(" ")[1];
+//     req.user = decodedToken;
 
-  try {
-    const decodedToken = await admin.auth().verifyIdToken(token);
-
-    req.user = decodedToken;
-
-    next();
-  } catch (error) {
-    return res.status(401).json({ message: "Unauthorized: Invalid token" });
-  }
-};
+//     next();
+//   } catch (error) {
+//     return res.status(401).json({ message: "Unauthorized: Invalid token" });
+//   }
+// };
 
 // Test route
 app.get("/", (req, res) => {
@@ -85,7 +75,7 @@ const client = new MongoClient(uri, {
 
 async function run() {
   try {
-    await client.connect();
+    // await client.connect();
     const userCollection = client.db("ZapshipDb").collection("User");
     const donationCollection = client.db("ZapshipDb").collection("Donations");
     const favoriteCollection = client.db("ZapshipDb").collection("Favorites");
@@ -93,6 +83,51 @@ async function run() {
     const charityRequestsCollection = client
       .db("ZapshipDb")
       .collection("charityRoleRequests");
+    // custom JWT
+
+    // JWT Endpoint: Create Token
+    app.post("/jwt", async (req, res) => {
+      const { email } = req.body;
+      try {
+        const user = await userCollection.findOne({ email });
+
+        if (!user) {
+          return res.status(404).json({ message: "User not found" });
+        }
+        const payload = { email: user.email, role: user.role };
+        const secretKey = process.env.JWT_SECRET_KEY;
+        const token = jwt.sign(payload, secretKey, { expiresIn: "1h" });
+
+        res.send({ token });
+      } catch (error) {
+        res.status(500).json({ message: "Error generating JWT" });
+      }
+    });
+
+    const verifyFirebaseToken = (req, res, next) => {
+      // Get the token from the Authorization header
+      const authHeader = req.headers.authorization;
+
+      // If no token is provided, return unauthorized
+      if (!authHeader || !authHeader.startsWith("Bearer ")) {
+        return res
+          .status(401)
+          .json({ message: "Unauthorized: No token provided" });
+      }
+
+      // Extract the token
+      const token = authHeader.split(" ")[1];
+
+      try {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET_KEY);
+
+        req.user = decoded;
+
+        next();
+      } catch (error) {
+        return res.status(401).json({ message: "Unauthorized: Invalid token" });
+      }
+    };
 
     // For Admin verification middleware
     const verifyAdmin = async (req, res, next) => {
@@ -107,7 +142,6 @@ async function run() {
         }
         next();
       } catch (error) {
-        console.error(error);
         res.status(500).json({ message: "Server error" });
       }
     };
@@ -174,7 +208,6 @@ async function run() {
 
         res.json(donations);
       } catch (error) {
-        console.error("Error fetching verified donations:", error);
         res.status(500).json({ message: "Server error" });
       }
     });
@@ -188,7 +221,6 @@ async function run() {
         );
         res.send(result);
       } catch (error) {
-        console.error(error);
         res.status(500).send({ message: "Failed to feature donation" });
       }
     });
@@ -203,19 +235,18 @@ async function run() {
         );
         res.send(result);
       } catch (error) {
-        console.error(error);
         res.status(500).send({ message: "Failed to remove feature" });
       }
     });
 
     app.get("/users/role/:email", verifyFirebaseToken, async (req, res) => {
       const email = req.params.email;
+
       try {
         const user = await userCollection.findOne({ email });
         if (!user) return res.status(404).json({ message: "User not found" });
         res.json({ role: user.role });
       } catch (err) {
-        console.error("Role fetch error:", err);
         res.status(500).json({ message: "Internal server error" });
       }
     });
@@ -258,7 +289,6 @@ async function run() {
 
           res.json({ message: "User promoted to admin" });
         } catch (error) {
-          console.error("Error promoting user:", error);
           res.status(500).json({ message: "Server error" });
         }
       }
@@ -298,7 +328,6 @@ async function run() {
 
           res.send(result);
         } catch (err) {
-          console.error("Delete user failed:", err);
           res.status(500).send({ message: "Failed to delete user" });
         }
       }
@@ -310,7 +339,6 @@ async function run() {
       verifyFirebaseToken,
       verifyAdmin,
       async (req, res) => {
-        console.log("Request body received:", req.body);
         try {
           const result = await charityRequestsCollection.find().toArray();
           res.status(200).json(result);
@@ -791,8 +819,65 @@ async function run() {
             avgRating,
           });
         } catch (err) {
-          console.error("Dashboard stats error:", err.message);
           res.status(500).json({ error: err.message });
+        }
+      }
+    );
+    // get in again
+    // for get pending request on myrequests
+    app.get("/charity/my-requests", verifyFirebaseToken, async (req, res) => {
+      try {
+        const email = req.query.email;
+        if (!email) return res.status(400).json({ message: "Email required" });
+
+        const requests = await donationCollection
+          .find({
+            requestedBy: email,
+            status: "Requested",
+            Pickupstatus: "Pending",
+          })
+          .sort({ createdAt: -1 })
+          .toArray();
+
+        res.json(requests);
+      } catch (error) {
+        res.status(500).json({ message: "Failed to fetch requests", error });
+      }
+    });
+    app.delete(
+      "/charity/cancel-request/:id",
+      verifyFirebaseToken,
+      async (req, res) => {
+        console.log(req.user.email);
+        try {
+          const id = req.params.id;
+
+          const result = await donationCollection.updateOne(
+            {
+              _id: new ObjectId(id),
+              requestedBy: req.user.email,
+            },
+            {
+              $set: {
+                requestedBy: null,
+                charityName: null,
+                requestDescription: null,
+                requestPickupTime: null,
+                donationStatus: "Available",
+                status: "Pending",
+              },
+            }
+          );
+
+          if (result.modifiedCount === 0) {
+            return res
+              .status(400)
+              .json({ message: "Request not found or cannot be canceled." });
+          }
+
+          res.json({ message: "Request successfully cancelled." });
+        } catch (error) {
+          res.status(500).json({ message: "Cancel request failed", error });
         }
       }
     );
@@ -800,7 +885,7 @@ async function run() {
     // ✅ 1. Get all donation requests made by this charity
     app.get("/requests", verifyFirebaseToken, async (req, res) => {
       const email = req.query.email;
-
+      console.log(email);
       const result = await donationCollection
         .find({ requestedBy: email })
         .toArray();
@@ -833,25 +918,44 @@ async function run() {
     });
 
     // ✅ 5. Get received donations (already picked up by this charity)
+    // app.get("/donate", verifyFirebaseToken, async (req, res) => {
+    //   const email = req.query.email;
+    //   const result = await donationCollection
+    //     .find({ requestedBy: email, Pickupstatus: "Confirmed" })
+    //     .sort({ updatedAt: -1 })
+    //     .toArray();
+    //   res.send(result);
+    // });
+
+    //
+    // for AggregationCursor
     app.get("/donate", verifyFirebaseToken, async (req, res) => {
-      const email = req.query.email;
-      const result = await donationCollection
-        .find({ requestedBy: email, Pickupstatus: "Confirmed" })
-        .sort({ updatedAt: -1 })
-        .toArray();
-      res.send(result);
+      try {
+        const email = req.query.email;
+
+        const donations = await donationCollection
+          .find({
+            requestedBy: email,
+          })
+          .toArray();
+
+        res.send(donations);
+      } catch (err) {
+        res
+          .status(500)
+          .json({ message: "Failed to fetch received donations", error: err });
+      }
     });
 
     // ✅ 6. Get all Stripe transactions for charity role request
     app.get("/payments/charity", verifyFirebaseToken, async (req, res) => {
       const email = req.query.email; // ✅ correct
-      console.log("Fetching charity payments for:", email);
 
       const result = await charityRequestsCollection
         .find({ email: email })
         .sort({ date: -1 })
         .toArray();
-      console.log(result);
+
       res.send(result);
     });
 
@@ -873,7 +977,6 @@ async function run() {
           return res.send({ applied: false });
         }
       } catch (error) {
-        console.error("Error checking charity role request:", error);
         return res.status(500).send({ message: "Internal server error" });
       }
     });
@@ -881,7 +984,7 @@ async function run() {
     app.post("/charity_role_requests", async (req, res) => {
       try {
         const { email } = req.body;
-        console.log(email);
+
         const exists = await charityRequestsCollection.findOne({ email });
         if (exists) {
           return res.status(400).json({ message: "Already applied." });
@@ -897,7 +1000,6 @@ async function run() {
           insertedId: result.insertedId,
         });
       } catch (err) {
-        console.error("❌ Error:", err);
         res.status(500).json({ message: "Something went wrong." });
       }
     });
@@ -936,7 +1038,6 @@ async function run() {
 
           res.json({ message: "Donation requested successfully" });
         } catch (error) {
-          console.error("Request donation error:", error);
           res.status(500).json({ message: "Server error" });
         }
       }
@@ -949,7 +1050,7 @@ async function run() {
       async (req, res) => {
         const { id } = req.params;
         const userEmail = req.user.email;
-        console.log(id, userEmail);
+
         try {
           // Make sure only the charity who requested can confirm pickup
           const donation = await donationCollection.findOne({
@@ -976,7 +1077,6 @@ async function run() {
 
           res.json({ message: "Pickup confirmed successfully" });
         } catch (error) {
-          console.error(error);
           res.status(500).json({ message: "Server error" });
         }
       }
@@ -1223,6 +1323,38 @@ async function run() {
         res.status(500).send("Server error");
       }
     });
+    app.get("/user/stats", verifyFirebaseToken, async (req, res) => {
+      try {
+        const userEmail = req.user.email;
+
+        const totalDonations = await donationCollection.countDocuments({
+          requestedBy: userEmail,
+        });
+        const successfulPickups = await donationCollection.countDocuments({
+          requestedBy: userEmail,
+          status: "Donated",
+          donationStatus: "Successfully Donated",
+        });
+        const totalFavorites = await favoriteCollection.countDocuments({
+          userEmail,
+        });
+        const totalReviews = await reviewsCollection.countDocuments({
+          reviewerEmail: userEmail,
+        });
+
+        res.json({
+          totalDonations,
+          successfulPickups,
+          totalFavorites,
+          totalReviews,
+        });
+      } catch (error) {
+        res
+          .status(500)
+          .json({ message: "Failed to get user stats", error: error.message });
+      }
+    });
+
     // Start listening
     app.listen(port, () => {
       console.log(`Server is running on port ${port}`);
