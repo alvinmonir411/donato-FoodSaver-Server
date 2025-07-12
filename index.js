@@ -524,20 +524,40 @@ async function run() {
       }
     });
 
+    // app.get("/getMytransection", async (req, res) => {
+    //   const email = req.query.email;
+
+    //   try {
+    //     const result = await charityRequestsCollection
+    //       .find({ email }) // ✅ use `find` to return a cursor
+    //       .toArray(); // ✅ now you can use `.toArray()`
+
+    //     res.send(result); // ✅ always returns an array
+    //   } catch (error) {
+    //     console.error("Error fetching transactions:", error);
+    //     res.status(500).send({ message: "Internal Server Error" });
+    //   }
+    // });
     app.get("/getMytransection", async (req, res) => {
       const email = req.query.email;
+      console.log("route hit");
+      if (!email) {
+        return res.status(400).json({ message: "Email is required" });
+      }
 
       try {
         const result = await charityRequestsCollection
-          .find({ email }) // ✅ use `find` to return a cursor
-          .toArray(); // ✅ now you can use `.toArray()`
+          .find({ email })
+          .sort({ createdAt: -1 })
+          .toArray();
 
-        res.send(result); // ✅ always returns an array
+        res.status(200).json(result);
       } catch (error) {
-        console.error("Error fetching transactions:", error);
-        res.status(500).send({ message: "Internal Server Error" });
+        console.error("Error fetching transactions:", error.message);
+        res.status(500).json({ message: "Internal Server Error" });
       }
     });
+
     // 👨‍🍳 ----------------------------- RESTAURANT ROUTES -----------------------------
 
     // Add new donation (restaurant)
